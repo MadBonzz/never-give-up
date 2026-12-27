@@ -24,27 +24,41 @@ async function readPost(id) {
     ['https://cdn.syndication.twimg.com/tweet-result?id=' + id + '&token=' + token, 'embed'],
     ['https://api.fxtwitter.com/status/' + id, 'fx'],
   ];
-  for (const [url, kind] of sources) {
-    try {
-      const response = await upstream(url);
-      if (!response.ok) continue;
-      const data = await response.json();
-      const post = kind === 'embed' ? data : data.tweet;
-      const handle = post?.user?.screen_name || post?.author?.screen_name;
-      if (String(post?.id_str || post?.id) !== id || !HANDLE.test(handle || '')) continue;
-      const media = post.mediaDetails || post.media?.all ||
-        (post.photos || []).map(p => ({ ...p, type: 'photo' }));
+  // Embeds can return a successful but truncated list. Compare all available
+  // lists, preferring mixed-media order so video slots keep their numbers.
+  const responses = await Promise.allSettled(sources.map(async ([url, kind]) => {
+    const response = await upstream(url);
+    if (!response.ok) return;
+    const data = await response.json();
+    const post = kind === 'embed' ? data : data.tweet;
+    const handle = post?.user?.screen_name || post?.author?.screen_name;
+    if (String(post?.id_str || post?.id) !== id || !HANDLE.test(handle || '')) return;
+    const lists = [
+      { media: post.mediaDetails, mixed: true },
+      { media: post.media?.all, mixed: true },
+      { media: post.media?.photos },
+      { media: post.photos },
+    ];
+    const candidates = [];
+    for (const { media, mixed } of lists) {
+      if (!Array.isArray(media)) continue;
       const photos = [];
       for (const [i, item] of media.entries()) {
-        if (item.type !== 'photo') continue;
+        if (mixed && item.type !== 'photo') continue;
         const file = photoFile(item.media_url_https || item.url);
-        if (!file) throw Error('Incomplete upstream photo');
         photos.push({ number: i + 1, file, alt: String(item.ext_alt_text || item.altText || '').slice(0, 1000) });
       }
-      return { id, handle, photos };
-    } catch { /* Try the other public embed source. */ }
-  }
-  throw Error('Could not read this post. Check that it is public and try again.');
+      candidates.push({ handle, photos, mixed });
+    }
+    return candidates.length ? candidates : [{ handle, photos: [] }];
+  }));
+  const candidates = responses.flatMap(r => r.value || []);
+  if (!candidates.length) throw Error('Could not read this post. Check that it is public and try again.');
+  const count = Math.max(...candidates.map(c => c.photos.length));
+  const complete = candidates.filter(c => c.photos.length === count && c.photos.every(p => p.file));
+  const best = complete.find(c => c.mixed) || complete[0];
+  if (!best) throw Error('Some photo links were incomplete. Please try again.');
+  return { id, handle: best.handle, photos: best.photos };
 }
 
 async function servePhoto(file, res) {

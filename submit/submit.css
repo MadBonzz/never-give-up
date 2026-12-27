@@ -14,7 +14,13 @@
 .publish:disabled { opacity: .65; cursor: wait; }
 #status { margin: 15px 0; }
 #status[data-error] { color: #ffb4a8; }
-#result img { max-width: 118px; max-height: 118px; margin: 0 7px 7px 0; vertical-align: top; border-radius: 3px; }
+#result figure { display: inline-block; margin: 0 10px 14px 0; vertical-align: top; }
+#result img { width: 116px; height: 110px; object-fit: contain; border-radius: 3px; }
+#result .failed::before {
+  display: grid; place-items: center; width: 116px; height: 110px;
+  content: "Unavailable"; background: #242424; color: #ffb4a8; font-size: 13px;
+}
+#result figcaption { color: #d1cdc4; font: 12px/1.5 ui-monospace, monospace; }
 #result a { display: block; width: fit-content; margin-top: 6px; }
 details { border-top: 1px solid #41403e; margin-top: 26px; padding-top: 15px; }
 summary { cursor: pointer; }

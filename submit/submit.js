@@ -1,9 +1,9 @@
-import { parsePost, missingPhotos, publish } from './publish.js';
+import { parsePost, missingPhotos, publish, latest, storageKey } from './publish.js';
+import { fingerprint } from './fingerprint.js';
 
 const $ = id => document.getElementById(id);
 const form = $('submission');
 const button = form.querySelector('button');
-const storageKey = 'never-give-up:publisher';
 // GitHub Pages serves static files. It uses the same public extractor as the Vercel site.
 const api = location.hostname.endsWith('.github.io')
   ? 'https://never-give-up-red.vercel.app/api/x-post' : '../api/x-post';
@@ -12,6 +12,17 @@ function message(text, error = false) {
   $('status').textContent = text;
   $('status').toggleAttribute('data-error', error);
 }
+
+function updateSelection() {
+  const number = parsePost($('post').value)?.number;
+  $('selection').hidden = !number;
+  $('single').checked = true;
+  $('selection-label').textContent = number ? 'Only add photo ' + number + ' (uncheck for all photos)' : '';
+}
+
+$('post').addEventListener('input', updateSelection);
+updateSelection();
+if (location.hash === '#access') $('access').open = true;
 
 function remember(token) {
   try {
@@ -54,18 +65,46 @@ async function preparePhoto(post, photo) {
     const [mime, contents] = data.split(',');
     const ext = { 'data:image/webp;base64': 'webp', 'data:image/png;base64': 'png' }[mime];
     if (!ext || !contents) throw Error('Could not encode this photo.');
-    return { ...photo, width: canvas.width, height: canvas.height, contents,
+    return { ...photo, width: canvas.width, height: canvas.height, contents, hash: fingerprint(canvas),
       path: 'images/x-' + post.id + '-' + photo.number + '.' + ext };
   } finally { URL.revokeObjectURL(url); }
 }
 
-function preview(photos) {
+// Avoid decoding a large post's full-size images all at once. Keep the
+// attachment order even if downloads finish in a different order.
+async function preparePhotos(post, photos) {
+  const prepared = [], failed = [];
+  for (let i = 0; i < photos.length; i += 3) {
+    const batch = photos.slice(i, i + 3);
+    message('Preparing photos… ' + i + ' of ' + photos.length);
+    const results = await Promise.allSettled(batch.map(photo => preparePhoto(post, photo)));
+    results.forEach((result, index) => {
+      if (result.status === 'fulfilled') prepared.push(result.value);
+      else failed.push(batch[index].number);
+    });
+  }
+  return { prepared, failed };
+}
+
+function preview(photos, numbers, failed, published) {
   $('result').replaceChildren();
   for (const p of photos) {
-    const img = new Image();
-    img.alt = p.alt || 'Photo ' + p.number;
-    img.src = api + '?file=' + encodeURIComponent(p.file);
-    $('result').append(img);
+    const figure = document.createElement('figure');
+    const caption = document.createElement('figcaption');
+    const state = failed.includes(p.number) ? 'failed'
+      : numbers.includes(p.number) ? (published ? 'added' : 'new') : 'duplicate';
+    if (state !== 'failed') {
+      const img = new Image();
+      img.alt = p.alt || 'Photo ' + p.number;
+      img.loading = 'lazy';
+      img.src = api + '?file=' + encodeURIComponent(p.file);
+      figure.append(img);
+    } else {
+      figure.className = 'failed';
+    }
+    caption.textContent = '#' + p.number + ' · ' + state;
+    figure.append(caption);
+    $('result').append(figure);
   }
 }
 
@@ -82,6 +121,7 @@ form.addEventListener('submit', async event => {
   $('result').replaceChildren();
   const link = parsePost($('post').value);
   if (!link) return message('Paste an X or Twitter post link, such as https://x.com/name/status/123.', true);
+  const single = link.number && $('single').checked;
   button.disabled = true;
   try {
     message('Finding photos…');
@@ -89,32 +129,47 @@ form.addEventListener('submit', async event => {
     if (!response.headers.get('content-type')?.includes('application/json')) throw Error('The photo extractor is unavailable. Try again shortly.');
     const post = await response.json();
     if (!response.ok) throw Error(post.error || 'Could not read this post.');
-    const photos = post.photos.filter(p => !link.number || p.number === link.number);
-    if (!photos.length) throw Error(link.number ? 'That attachment is not a photo on this post.' : 'This post has no attached photos. Video and text-only posts cannot be added.');
-    preview(photos);
-
+    const photos = post.photos.filter(p => !single || p.number === link.number);
+    if (!photos.length) throw Error(single ? 'That attachment is not a photo on this post.' : 'This post has no attached photos. Video and text-only posts cannot be added.');
     const token = $('token').value.trim();
-    if (!token) {
+    let revision;
+    if (token) revision = await latest(token);
+    else {
       const wall = await fetch('../index.html', { cache: 'no-store' });
-      if (wall.ok && !missingPhotos(await wall.text(), post.id, photos).length) {
-        message('Already on the wall.');
-        addLink('View the wall ↗', '../');
-        return;
-      }
+      if (!wall.ok) throw Error('Could not load the wall. Please try again.');
+      revision = { html: await wall.text() };
+    }
+    const pending = missingPhotos(revision.html, post.id, photos);
+    const { prepared, failed } = await preparePhotos(post, pending);
+    let numbers, url;
+    if (token) {
+      message('Publishing to GitHub…');
+      ({ numbers, url } = await publish(token, post, prepared, revision));
+      if ($('remember').checked) remember(token);
+    } else {
+      numbers = missingPhotos(revision.html, post.id, prepared).map(p => p.number);
+    }
+    preview(photos, numbers, failed, Boolean(token));
+    const skipped = photos.length - numbers.length - failed.length;
+    const total = post.photos.length;
+    let summary = (photos.length === total ? total + (total === 1 ? ' photo found. ' : ' photos found. ')
+      : 'Selected photo ' + link.number + ' from ' + total + ' photos. ') +
+      numbers.length + (token ? ' added, ' : ' new, ') + skipped + (skipped === 1 ? ' duplicate skipped.' : ' duplicates skipped.');
+    if (failed.length) summary += ' Failed to prepare #' + failed.join(', #') + '. Submit again to retry.';
+    if (!token && numbers.length) {
       $('access').open = true;
       $('token').focus();
-      return message('Photos found. Set up publishing access below, then click “add to the wall”.');
+      summary += ' Set up publishing access, then click “add to the wall”.';
     }
-    message('Preparing ' + photos.length + (photos.length === 1 ? ' photo…' : ' photos…'));
-    const prepared = await Promise.all(photos.map(p => preparePhoto(post, p)));
-    message('Publishing to GitHub…');
-    const added = await publish(token, post, prepared);
-    if ($('remember').checked) remember(token);
-    if (added.count) {
-      message(added.count + (added.count === 1 ? ' photo added.' : ' photos added.') + ' The wall will update when deployment finishes.');
-      addLink('View commit ↗', added.url);
-      form.reset();
-    } else message('Already on the wall.');
+    if (url) {
+      summary += ' The wall will update after deployment.';
+      addLink('View commit ↗', url);
+      if (!failed.length) {
+        form.reset();
+        updateSelection();
+      }
+    }
+    message(summary, failed.length > 0);
     addLink('View the wall ↗', '../');
   } catch (error) {
     message(error.message || 'Submission failed. Please try again.', true);

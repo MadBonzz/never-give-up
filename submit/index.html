@@ -20,7 +20,10 @@
       <label for="post">X post link</label>
       <input id="post" name="post" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false"
              placeholder="https://x.com/…/status/…" required>
-      <p class="hint">A post link adds all its photos. A /photo/2 link adds just the second one.</p>
+      <p class="hint">A post link adds all its photos. We skip images already on the wall.</p>
+      <label id="selection" class="remember" hidden>
+        <input id="single" type="checkbox" checked> <span id="selection-label"></span>
+      </label>
       <button type="submit" class="publish">add to the wall ↗</button>
     </form>
     <p id="status" role="status" aria-live="polite"></p>
